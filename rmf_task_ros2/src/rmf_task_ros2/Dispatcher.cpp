@@ -46,6 +46,11 @@
 #include <rmf_api_msgs/schemas/task_state.hpp>
 #include <rmf_api_msgs/schemas/error.hpp>
 
+#include <std_msgs/msg/string.hpp>
+
+#include <algorithm>
+#include <cstdint>
+#include <optional>
 #include <random>
 #include <unordered_set>
 
@@ -141,6 +146,10 @@ public:
   rclcpp::Subscription<ApiRequestMsg>::SharedPtr api_request;
   rclcpp::Publisher<ApiResponseMsg>::SharedPtr api_response;
 
+  using TaskStateUpdateMsg = std_msgs::msg::String;
+  rclcpp::Publisher<TaskStateUpdateMsg>::SharedPtr task_state_update_pub =
+    nullptr;
+
   class ApiMemory
   {
   public:
@@ -191,6 +200,8 @@ public:
   DispatchStates active_dispatch_states;
   DispatchStates finished_dispatch_states;
   std::size_t task_counter = 0; // index for generating task_id
+  // last timestamp used in a task_id, for use_timestamp_for_task_id
+  std::optional<int64_t> last_task_id_timestamp;
   builtin_interfaces::msg::Duration bidding_time_window;
   std::size_t terminated_tasks_max_size;
   int publish_active_tasks_period;
@@ -294,9 +305,15 @@ public:
         this->handle_dispatch_ack(*msg);
       });
 
+    task_state_update_pub = node->create_publisher<TaskStateUpdateMsg>(
+      rmf_task_ros2::TaskStateUpdateTopicName,
+      rclcpp::ServicesQoS().keep_last(10).reliable().transient_local());
+
     if (server_uri)
+    {
       broadcast_client = rmf_websocket::BroadcastClient::make(
         *server_uri, node);
+    }
 
     auctioneer = bidding::Auctioneer::make(
       node,
@@ -523,9 +540,15 @@ public:
       }
       else if (use_timestamp_for_task_id)
       {
-        task_id += std::to_string(
-          static_cast<int>(std::round(node->get_clock()->now().seconds() *
-          1e3)));
+        // Two requests can arrive within the same millisecond, or while a
+        // simulated clock is not advancing, so never reuse a timestamp.
+        int64_t timestamp =
+          node->get_clock()->now().nanoseconds() / 1'000'000;
+        if (last_task_id_timestamp.has_value())
+          timestamp = std::max(timestamp, *last_task_id_timestamp + 1);
+
+        last_task_id_timestamp = timestamp;
+        task_id += std::to_string(timestamp);
       }
       else
       {
@@ -536,7 +559,8 @@ public:
         rmf_task_msgs::build<bidding::BidNoticeMsg>()
         .request(task_request_json.dump())
         .task_id(task_id)
-        .time_window(bidding_time_window));
+        .time_window(bidding_time_window)
+        .dry_run(false));
 
       nlohmann::json response_json;
       response_json["success"] = true;
@@ -599,7 +623,8 @@ public:
       rmf_task_msgs::build<bidding::BidNoticeMsg>()
       .request(task_request.dump())
       .task_id(task_id)
-      .time_window(bidding_time_window));
+      .time_window(bidding_time_window)
+      .dry_run(false));
 
     return task_id;
   }
@@ -795,14 +820,18 @@ public:
       }
 
       /// Publish failed bid
+      const auto task_state =
+        create_task_state_json(dispatch_state, "failed");
+      auto task_state_update = _task_state_update_json;
+      task_state_update["data"] = task_state;
       if (broadcast_client)
       {
-        const auto task_state =
-          create_task_state_json(dispatch_state, "failed");
-        auto task_state_update = _task_state_update_json;
-        task_state_update["data"] = task_state;
         broadcast_client->publish(task_state_update);
       }
+
+      TaskStateUpdateMsg update_msg;
+      update_msg.data = task_state_update.dump();
+      task_state_update_pub->publish(update_msg);
 
       auctioneer->ready_for_next_bid();
       return;
@@ -903,6 +932,7 @@ public:
     }
 
     finished_dispatch_states[active_it->first] = active_it->second;
+    active_dispatch_states.erase(active_it);
   }
 
   void publish_dispatch_states()
